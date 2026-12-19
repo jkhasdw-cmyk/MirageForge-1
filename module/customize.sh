@@ -33,6 +33,10 @@ unzip -o "$ZIPFILE" \
 if [ ! -f "$MODPATH/zygisk/$ABI.so" ]; then
   abort "! 错误：未找到适配当前架构 ($ABI) 的 Zygisk 引擎库"
 fi
+case "$ARCH" in
+  arm|arm64) rm -f "$MODPATH/zygisk/x86.so" "$MODPATH/zygisk/x86_64.so" 2>/dev/null ;;
+  x86|x64)   rm -f "$MODPATH/zygisk/arm64-v8a.so" "$MODPATH/zygisk/armeabi-v7a.so" 2>/dev/null ;;
+esac
 ui_print "- 已就绪 Zygisk 引擎 ($MOD_VER): zygisk/$ABI.so"
 
 mkdir -p "$MODPATH/bin"
@@ -47,9 +51,6 @@ fi
 
 chmod 0755 "$MODPATH/bin/mirageforge_cli"
 chcon u:object_r:system_file:s0 "$MODPATH/bin/mirageforge_cli" 2>/dev/null
-
-mkdir -p "$MODPATH/system/bin"
-ln -sf "/data/adb/modules/mirage_forge/bin/mirageforge_cli" "$MODPATH/system/bin/mirageforge_cli"
 
 ui_print "- 正在通过 Rust mirageforge_cli ($MOD_VER) 同步全息模板库..."
 "$MODPATH/bin/mirageforge_cli" init
