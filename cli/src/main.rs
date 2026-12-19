@@ -7,7 +7,6 @@ mod audit;
 mod backup;
 mod compiler;
 mod daemon;
-mod db;
 mod device_info;
 mod fs_atomic;
 mod ipc;
@@ -165,16 +164,15 @@ fn print_audit_pretty(report: &audit::AuditReport) {
     );
     println!("==========================================");
     println!(
-        "- 配置态: {} | Prop:{} | VFS:{} | CPU:{} | GPU:{} | Scope:{} | Probe:{}",
+        "- 配置态: {} | Prop:{} | GPU:{} | MountNS:{} | Scope:{} | Probe:{}",
         if report.configured {
             report.tpl_id.as_str()
         } else {
             "原生(未配置)"
         },
         report.prop_mode,
-        report.vfs_mode,
-        report.cpu_mode,
         report.gpu_mode,
+        report.mount_ns as u8,
         report.process_scope,
         report.probe as u8
     );
@@ -411,7 +409,7 @@ fn main() {
             );
         } else {
             println!(
-                "[MirageForge] Rust CLI v{} initialized ({} templates ready, SQLite mirage.db active).",
+                "[MirageForge] Rust CLI v{} initialized ({} templates ready).",
                 store.meta.version,
                 store.templates.len()
             );
@@ -431,10 +429,9 @@ fn main() {
             let ipc_ready = ping.is_some();
             let buffered_logs = ping.as_ref().map(|p| p.buffered_logs).unwrap_or(0);
             let runtime_map = StoreEngine::load_runtime_status();
-            let (db_ver, db_size) = db::db_schema_and_size();
             if json_mode {
                 println!(
-                    "{{\"ok\":true,\"version\":\"{}\",\"versionCode\":{},\"activeApps\":{},\"templateCount\":{},\"autoSpoofEnabled\":{},\"watcherRunning\":{},\"watcherPid\":{},\"daemonRunning\":{},\"daemonPid\":{},\"ipcReady\":{},\"bufferedLogs\":{},\"runtimeStatusCount\":{},\"dbSchemaVersion\":{},\"dbSizeBytes\":{}}}",
+                    "{{\"ok\":true,\"version\":\"{}\",\"versionCode\":{},\"activeApps\":{},\"templateCount\":{},\"autoSpoofEnabled\":{},\"watcherRunning\":{},\"watcherPid\":{},\"daemonRunning\":{},\"daemonPid\":{},\"ipcReady\":{},\"bufferedLogs\":{},\"runtimeStatusCount\":{}}}",
                     store.meta.version,
                     store.meta.version_code,
                     store.routes.len(),
@@ -446,19 +443,12 @@ fn main() {
                     daemon_pid.unwrap_or(0),
                     ipc_ready,
                     buffered_logs,
-                    runtime_map.len(),
-                    db_ver,
-                    db_size
+                    runtime_map.len()
                 );
             } else {
                 println!("==========================================");
                 println!("  蜃楼工坊 · MirageForge v{} (Rust Core)", store.meta.version);
                 println!("==========================================");
-                println!(
-                    "- SQLite 存储引擎: mirage.db (schema v{}, {} KB)",
-                    db_ver,
-                    (db_size + 1023) / 1024
-                );
                 println!("- 已储备全息模板数: {} 套", store.templates.len());
                 println!("- 当前生效分流应用: {} 款", store.routes.len());
                 println!(
@@ -483,24 +473,19 @@ fn main() {
                         .get(&r.tpl_id)
                         .map(|t| t.name.as_str())
                         .unwrap_or(&r.tpl_id);
-                    let prop_eff = if r.has_any_prop_domain() {
-                        r.prop_mode.as_str()
-                    } else {
-                        "off"
-                    };
                     println!(
-                        "  * {} -> [{} | Prop:{} VFS:{} | Build:{} CPU:{}({}) GL:{}({}) Mem:{} | HDR:{} Proc:{} Probe:{} SDK:{} FPS:{}Hz]",
+                        "  * {} -> [{} | Build:{}({}) GL:{}({}) HDR:{} CPU:{} Mem:{} Nodes:{} MountNS:{} Proc:{} Probe:{} SDK:{} FPS:{}Hz]",
                         r.pkg_name,
                         m_name,
-                        prop_eff,
-                        r.vfs_mode,
                         r.build as u8,
-                        r.cpu as u8,
-                        r.cpu_mode,
+                        r.prop_mode,
                         r.gl as u8,
                         r.gpu_mode,
-                        r.mem as u8,
                         r.hdr_spoof as u8,
+                        r.cpu as u8,
+                        r.mem as u8,
+                        r.vfs_nodes as u8,
+                        r.mount_ns as u8,
                         r.process_scope,
                         r.probe as u8,
                         r.sdk_spoof as u8,
@@ -763,49 +748,20 @@ fn main() {
             let sub = args.get(2).map(|s| s.as_str()).unwrap_or("");
             if sub == "set" && args.len() >= 5 {
                 let fps_str = get_opt(&args, "--fps", get_opt(&args, "--refresh-rate", "0"));
-                let legacy_vfs_opt = find_opt(&args, "--vfs").map(parse_bool_val);
-                let legacy_vfs_nodes_opt = find_opt(&args, "--vfs-nodes").map(parse_bool_val);
-                let legacy_mount_ns_opt = find_opt(&args, "--mount-ns")
-                    .or_else(|| find_opt(&args, "--seccomp"))
-                    .map(parse_bool_val);
-
-                // 极简安全默认：仅开启 build，其余高风险硬件域（CPU/GPU/内存）默认关闭
-                let build = find_opt(&args, "--build").map(parse_bool_val).unwrap_or(true);
-                let gl = find_opt(&args, "--gl").map(parse_bool_val).unwrap_or(false);
-                let cpu = find_opt(&args, "--cpu")
-                    .map(parse_bool_val)
-                    .or(legacy_vfs_opt)
-                    .unwrap_or(false);
-                let mem = find_opt(&args, "--mem")
-                    .map(parse_bool_val)
-                    .or(legacy_vfs_opt)
-                    .unwrap_or(false);
+                let mount_ns_str = get_opt(&args, "--mount-ns", get_opt(&args, "--seccomp", "0"));
+                let legacy_vfs = parse_bool_val(get_opt(&args, "--vfs", "1"));
+                let cpu = find_opt(&args, "--cpu").map(parse_bool_val).unwrap_or(legacy_vfs);
+                let mem = find_opt(&args, "--mem").map(parse_bool_val).unwrap_or(legacy_vfs);
+                let vfs_nodes = find_opt(&args, "--vfs-nodes").map(parse_bool_val).unwrap_or(legacy_vfs);
 
                 let prop_mode = if let Some(pm) = find_opt(&args, "--prop-mode") {
                     sanitize_prop_mode(pm)
-                } else if let Some(cow_s) = find_opt(&args, "--cow-prop") {
-                    if parse_bool_val(cow_s) {
-                        "cow".into()
-                    } else {
-                        "hook".into()
-                    }
-                } else {
+                } else if parse_bool_val(get_opt(&args, "--cow-prop", "0")) {
                     "cow".into()
-                };
-
-                let vfs_mode = if let Some(vm) = find_opt(&args, "--vfs-mode") {
-                    sanitize_vfs_mode(vm)
-                } else if cpu || mem || legacy_vfs_nodes_opt.unwrap_or(false) {
-                    if legacy_mount_ns_opt.unwrap_or(true) {
-                        "mount_ns".into()
-                    } else {
-                        "plt".into()
-                    }
                 } else {
-                    "off".into()
+                    "hook".into()
                 };
 
-                let cpu_mode = sanitize_cpu_mode(get_opt(&args, "--cpu-mode", "minimal"));
                 let gpu_mode = sanitize_gpu_mode(get_opt(&args, "--gpu-mode", "safe"));
                 let process_scope =
                     sanitize_process_scope(get_opt(&args, "--process-scope", "smart"));
@@ -841,22 +797,30 @@ fn main() {
                 let mut route = AppRoute {
                     pkg_name: args[3].clone(),
                     tpl_id: args[4].clone(),
-                    build,
+                    build: parse_bool_val(get_opt(&args, "--build", "1")),
                     prop_mode,
                     cow_prop: false,
-                    gl,
+                    gl: parse_bool_val(get_opt(&args, "--gl", "1")),
                     gpu_mode,
-                    vfs: false,
-                    vfs_mode,
+                    vfs: cpu || mem || vfs_nodes,
                     cpu,
-                    cpu_mode,
                     mem,
-                    vfs_nodes: false,
+                    vfs_nodes,
                     probe: parse_bool_val(get_opt(&args, "--probe", "0")),
                     sdk_spoof: parse_bool_val(get_opt(&args, "--sdk", "0")),
                     hdr_spoof: parse_bool_val(get_opt(&args, "--hdr", "0")),
                     refresh_rate: sanitize_refresh_rate(fps_str.parse::<i32>().unwrap_or(0)),
-                    mount_ns: false,
+                    mount_ns: parse_bool_val(mount_ns_str),
+                    mount_ns_skip_dynamic_prop: parse_bool_val(get_opt(
+                        &args,
+                        "--mount-ns-skip-dynamic-prop",
+                        "1",
+                    )),
+                    vfs_passthrough_cpufreq: parse_bool_val(get_opt(
+                        &args,
+                        "--vfs-passthrough-cpufreq",
+                        "0",
+                    )),
                     process_scope,
                     process_rules,
                     overrides,
@@ -1012,7 +976,15 @@ fn main() {
             }
         }
         "export" if args.len() >= 3 => {
-            let ok = write_file_atomic(&args[2], &store.export_full_json(), 0o644);
+            let out_path = args[2].as_str();
+            let ok = if !out_path.is_empty()
+                && !out_path.contains("..")
+                && out_path.starts_with('/')
+            {
+                write_file_atomic(out_path, &store.export_full_json(), 0o644)
+            } else {
+                false
+            };
             println!("{{\"ok\":{}}}", ok);
             if !ok {
                 process::exit(1);
