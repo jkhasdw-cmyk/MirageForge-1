@@ -3,10 +3,9 @@
 // MirageForge: https://github.com/jjh138792/MirageForge
 
 use crate::models::{
-    sanitize_cpu_mode, sanitize_gpu_mode, sanitize_process_rules, sanitize_process_scope,
-    sanitize_prop_mode, sanitize_refresh_rate, sanitize_vfs_mode, AppRoute, DeviceTemplate,
+    sanitize_gpu_mode, sanitize_process_rules, sanitize_process_scope, sanitize_prop_mode,
+    sanitize_refresh_rate, AppRoute, DeviceTemplate,
 };
-use std::collections::BTreeSet;
 
 fn parse_fingerprint_type_tags(fp: &str) -> Option<(&str, &str)> {
     let trimmed = fp.trim();
@@ -21,46 +20,8 @@ fn parse_fingerprint_type_tags(fp: &str) -> Option<(&str, &str)> {
     Some((bt, tg))
 }
 
-fn is_blocked_custom_prop(key: &str, sdk_spoof: bool) -> bool {
-    if key.is_empty() || key.contains("lcd_density") || key.ends_with(".dpi") {
-        return true;
-    }
-    if !sdk_spoof
-        && (key.contains("build.version.sdk")
-            || key.contains("build.version.release")
-            || key.contains("first_api_level")
-            || key.contains("preview_sdk")
-            || key.contains("version.codename"))
-    {
-        return true;
-    }
-    false
-}
-
-fn collect_explicit_custom_lines(
-    block: &str,
-    sdk_spoof: bool,
-    keys_out: &mut BTreeSet<String>,
-    lines_out: &mut Vec<String>,
-) {
-    for raw in block.lines() {
-        let tr = raw.trim();
-        if tr.is_empty() || tr.starts_with('#') {
-            continue;
-        }
-        if let Some(eq) = tr.find('=') {
-            let k = tr[..eq].trim();
-            if is_blocked_custom_prop(k, sdk_spoof) {
-                continue;
-            }
-            keys_out.insert(k.to_string());
-            lines_out.push(tr.to_string());
-        }
-    }
-}
-
 pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
-    let mut lines: Vec<String> = Vec::with_capacity(180);
+    let mut lines: Vec<String> = Vec::with_capacity(160);
 
     // 仅用于模板结构化表单字段：空字符串不输出（严格 0 改动）
     let push_kv = |out: &mut Vec<String>, k: &str, v: &str| {
@@ -71,64 +32,56 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
         }
     };
 
-    let any_prop = route.has_any_prop_domain();
-    let any_file_domain = route.has_any_file_domain();
-    let prop_mode = if any_prop {
+    let prop_mode = if route.build {
         sanitize_prop_mode(&route.prop_mode)
     } else {
-        "off".into()
+        "hook".into()
     };
-    let vfs_mode = if any_file_domain {
-        sanitize_vfs_mode(&route.vfs_mode)
-    } else {
-        "off".into()
-    };
-    let vfs_active = any_file_domain && vfs_mode != "off";
-    let mount_ns_active = vfs_active && vfs_mode == "mount_ns";
     let gpu_mode = if route.gl {
         sanitize_gpu_mode(&route.gpu_mode)
     } else {
         "safe".into()
     };
-    let cpu_mode = if route.cpu {
-        sanitize_cpu_mode(&route.cpu_mode)
-    } else {
-        "minimal".into()
-    };
     let process_scope = sanitize_process_scope(&route.process_scope);
     let process_rules = sanitize_process_rules(&route.process_rules);
+
+    let any_vfs = route.cpu || route.mem || route.vfs_nodes;
     let effective_fps = sanitize_refresh_rate(route.refresh_rate);
     let enable_hdr = (route.build || route.gl) && route.hdr_spoof;
-    let effective_sdk_spoof = route.build && route.sdk_spoof;
 
     // 1. 模块级总控元数据
     push_kv(&mut lines, "META:ENABLE_BUILD", if route.build { "1" } else { "0" });
-    push_kv(&mut lines, "META:ENABLE_PROP", if any_prop { "1" } else { "0" });
     push_kv(&mut lines, "META:PROP_MODE", &prop_mode);
     push_kv(
         &mut lines,
         "META:ENABLE_COW_PROP",
-        if any_prop && prop_mode == "cow" { "1" } else { "0" },
+        if route.build && prop_mode == "cow" { "1" } else { "0" },
     );
     push_kv(&mut lines, "META:ENABLE_GL", if route.gl { "1" } else { "0" });
     if route.gl {
         push_kv(&mut lines, "META:GPU_MODE", &gpu_mode);
     }
     push_kv(&mut lines, "META:ENABLE_HDR", if enable_hdr { "1" } else { "0" });
+    push_kv(&mut lines, "META:ENABLE_VFS", if any_vfs { "1" } else { "0" });
     push_kv(&mut lines, "META:ENABLE_CPU", if route.cpu { "1" } else { "0" });
-    if route.cpu {
-        push_kv(&mut lines, "META:CPU_MODE", &cpu_mode);
-    }
     push_kv(&mut lines, "META:ENABLE_MEM", if route.mem { "1" } else { "0" });
-    push_kv(&mut lines, "META:VFS_MODE", &vfs_mode);
-    push_kv(&mut lines, "META:ENABLE_VFS", if vfs_active { "1" } else { "0" });
-    push_kv(&mut lines, "META:ENABLE_VFS_NODES", if vfs_active { "1" } else { "0" });
-    push_kv(&mut lines, "META:ENABLE_MOUNT_NS", if mount_ns_active { "1" } else { "0" });
+    push_kv(&mut lines, "META:ENABLE_VFS_NODES", if route.vfs_nodes { "1" } else { "0" });
+    push_kv(&mut lines, "META:ENABLE_MOUNT_NS", if any_vfs && route.mount_ns { "1" } else { "0" });
+    push_kv(
+        &mut lines,
+        "META:MOUNT_NS_SKIP_DYNAMIC_PROP",
+        if route.mount_ns_skip_dynamic_prop { "1" } else { "0" },
+    );
+    push_kv(
+        &mut lines,
+        "META:VFS_PASSTHROUGH_CPUFREQ",
+        if route.vfs_passthrough_cpufreq { "1" } else { "0" },
+    );
     push_kv(&mut lines, "META:ENABLE_PROBE", if route.probe { "1" } else { "0" });
     push_kv(
         &mut lines,
         "META:FORCE_SPOOF_SDK",
-        if effective_sdk_spoof { "1" } else { "0" },
+        if route.build && route.sdk_spoof { "1" } else { "0" },
     );
     push_kv(&mut lines, "META:PROCESS_SCOPE", &process_scope);
     if process_scope == "custom" && !process_rules.is_empty() {
@@ -138,7 +91,7 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
         push_kv(&mut lines, "META:REFRESH_RATE", &effective_fps.to_string());
     }
 
-    // 2. GPU · Vulkan · OpenCL 独占段
+    // 2. OpenGL ES / Vulkan / OpenCL 三大独立渲染计算段（仅输出用户显式填写的字段）
     if route.gl {
         push_kv(&mut lines, "GLES:VENDOR", &tpl.gl_vendor);
         push_kv(&mut lines, "GLES:RENDERER", &tpl.gl_renderer);
@@ -169,7 +122,7 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
         }
     }
 
-    // 3. 文件引擎 VFS 段（仅在文件引擎非 off 时输出，按 CPU / 内存与内核 1:1 严格切分）
+    // 3. 硬件与文件节点拓扑模块（支持单应用局部覆写；未填 / 0 绝不塞默认假值）
     let ram_gb = route
         .overrides
         .ram_gb
@@ -181,7 +134,7 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
         .filter(|&v| v > 0)
         .unwrap_or(tpl.cpu_cores);
 
-    if vfs_active && route.cpu {
+    if route.cpu || route.vfs_nodes {
         push_kv(&mut lines, "VFS:CPU_HARDWARE", &tpl.cpu_hardware);
         if cpu_cores > 0 {
             push_kv(&mut lines, "VFS:CPU_CORES", &cpu_cores.to_string());
@@ -192,53 +145,19 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
         push_kv(&mut lines, "VFS:CPU_CLUSTERS", &tpl.cpu_clusters);
         push_kv(&mut lines, "VFS:SOC_ID", &tpl.soc_id);
         push_kv(&mut lines, "VFS:SOC_MACHINE", &tpl.soc_machine);
+        push_kv(&mut lines, "VFS:KERNEL_RELEASE", &tpl.kernel_release);
+        push_kv(&mut lines, "VFS:KERNEL_VERSION", &tpl.kernel_version);
     }
 
-    if vfs_active && route.mem {
+    if route.mem {
         if ram_gb > 0 {
             push_kv(&mut lines, "VFS:RAM_GB", &ram_gb.to_string());
         }
         push_kv(&mut lines, "VFS:DDR_TYPE", &tpl.ddr_type);
         push_kv(&mut lines, "VFS:DDR_VENDOR", &tpl.ddr_vendor);
-        push_kv(&mut lines, "VFS:KERNEL_RELEASE", &tpl.kernel_release);
-        push_kv(&mut lines, "VFS:KERNEL_VERSION", &tpl.kernel_version);
     }
 
-    // 4. 预先收集用户显式自定义属性键：
-    //    凡用户显式编写的键均升级为可尾插，跳过下方自动展开的 PROP_PATCH: 重复输出
-    let mut explicit_custom_keys: BTreeSet<String> = BTreeSet::new();
-    let mut explicit_custom_lines: Vec<String> = Vec::new();
-    if route.build {
-        collect_explicit_custom_lines(
-            &tpl.custom_props,
-            effective_sdk_spoof,
-            &mut explicit_custom_keys,
-            &mut explicit_custom_lines,
-        );
-    }
-    if any_prop && !route.overrides.custom_props.is_empty() {
-        collect_explicit_custom_lines(
-            &route.overrides.custom_props,
-            effective_sdk_spoof,
-            &mut explicit_custom_keys,
-            &mut explicit_custom_lines,
-        );
-    }
-
-    let push_prop = |out: &mut Vec<String>, k: &str, v: &str, patch_only: bool| {
-        let kt = k.trim();
-        let vt = v.trim();
-        if kt.is_empty() || vt.is_empty() || explicit_custom_keys.contains(kt) {
-            return;
-        }
-        if patch_only {
-            out.push(format!("PROP_PATCH:{}={}", kt, vt));
-        } else {
-            out.push(format!("{}={}", kt, vt));
-        }
-    };
-
-    // 4A. 系统属性与 Build 独占段（保留 BOARD / HARDWARE，绝不泄漏 CPU SoC 或内存 DDR 键）
+    // 4. 系统属性与 Java Build 反射表（严格仅输出模板实际填写的字段 + 原样自定义属性池）
     if route.build {
         push_kv(&mut lines, "BUILD:MODEL", &tpl.model);
         push_kv(&mut lines, "BUILD:BRAND", &tpl.brand);
@@ -248,6 +167,8 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
         push_kv(&mut lines, "BUILD:HARDWARE", &tpl.hardware);
         push_kv(&mut lines, "BUILD:BOARD", &tpl.board);
         push_kv(&mut lines, "BUILD:BOOTLOADER", &tpl.bootloader);
+        push_kv(&mut lines, "BUILD:SOC_MANUFACTURER", &tpl.soc_manufacturer);
+        push_kv(&mut lines, "BUILD:SOC_MODEL", &tpl.soc_model);
         push_kv(&mut lines, "BUILD:ID", &tpl.build_id);
         push_kv(&mut lines, "BUILD:DISPLAY", &tpl.display_id);
         push_kv(&mut lines, "BUILD:HOST", &tpl.build_host);
@@ -257,14 +178,14 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
         if let Some((b_type, b_tags)) = parse_fingerprint_type_tags(&tpl.fingerprint) {
             push_kv(&mut lines, "BUILD:TYPE", b_type);
             push_kv(&mut lines, "BUILD:TAGS", b_tags);
-            push_prop(&mut lines, "ro.build.type", b_type, false);
-            push_prop(&mut lines, "ro.build.tags", b_tags, false);
+            push_kv(&mut lines, "ro.build.type", b_type);
+            push_kv(&mut lines, "ro.build.tags", b_tags);
         }
 
         if let Ok(bt_ms) = tpl.build_time.trim().parse::<i64>() {
             if bt_ms > 0 {
                 push_kv(&mut lines, "BUILD:TIME", &bt_ms.to_string());
-                push_prop(&mut lines, "ro.build.date.utc", &(bt_ms / 1000).to_string(), false);
+                push_kv(&mut lines, "ro.build.date.utc", &(bt_ms / 1000).to_string());
             }
         }
 
@@ -289,23 +210,23 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
                 .collect();
 
             push_kv(&mut lines, "BUILD:SUPPORTED_ABIS", &abis_joined);
-            push_prop(&mut lines, "ro.product.cpu.abi", abi_list[0], false);
-            push_prop(&mut lines, "ro.product.cpu.abilist", &abis_joined, false);
+            push_kv(&mut lines, "ro.product.cpu.abi", abi_list[0]);
+            push_kv(&mut lines, "ro.product.cpu.abilist", &abis_joined);
             if !abis_64.is_empty() {
                 let s64 = abis_64.join(",");
                 push_kv(&mut lines, "BUILD:SUPPORTED_64_BIT_ABIS", &s64);
-                push_prop(&mut lines, "ro.product.cpu.abilist64", &s64, false);
+                push_kv(&mut lines, "ro.product.cpu.abilist64", &s64);
             }
             if !abis_32.is_empty() {
                 let s32 = abis_32.join(",");
                 push_kv(&mut lines, "BUILD:SUPPORTED_32_BIT_ABIS", &s32);
-                push_prop(&mut lines, "ro.product.cpu.abilist32", &s32, false);
+                push_kv(&mut lines, "ro.product.cpu.abilist32", &s32);
             }
         }
 
         push_kv(&mut lines, "VERSION:INCREMENTAL", &tpl.incremental);
         push_kv(&mut lines, "VERSION:SECURITY_PATCH", &tpl.security_patch);
-        if effective_sdk_spoof {
+        if route.sdk_spoof {
             if !tpl.sdk_int.trim().is_empty() {
                 push_kv(&mut lines, "VERSION:CODENAME", "REL");
                 push_kv(&mut lines, "VERSION:PREVIEW_SDK_INT", "0");
@@ -315,221 +236,100 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
             push_kv(&mut lines, "VERSION:RELEASE", &tpl.release);
         }
 
-        // 基础标准 AOSP 键（part == ""）允许常规覆写；
-        // 自动展开的分区变体（system./vendor./odm./product./system_ext.）一律标 PROP_PATCH: 只修不插
         for part in &["", "system.", "vendor.", "odm.", "product.", "system_ext."] {
-            let is_partition_variant = !part.is_empty();
-            push_prop(&mut lines, &format!("ro.product.{}model", part), &tpl.model, is_partition_variant);
-            push_prop(&mut lines, &format!("ro.product.{}brand", part), &tpl.brand, is_partition_variant);
-            push_prop(&mut lines, &format!("ro.product.{}manufacturer", part), &tpl.manufacturer, is_partition_variant);
-            push_prop(&mut lines, &format!("ro.product.{}device", part), &tpl.device, is_partition_variant);
-            push_prop(&mut lines, &format!("ro.product.{}name", part), &tpl.product, is_partition_variant);
-            push_prop(&mut lines, &format!("ro.{}build.id", part), &tpl.build_id, is_partition_variant);
-            push_prop(&mut lines, &format!("ro.{}build.display.id", part), &tpl.display_id, is_partition_variant);
-            push_prop(&mut lines, &format!("ro.{}build.version.incremental", part), &tpl.incremental, is_partition_variant);
-            push_prop(&mut lines, &format!("ro.{}build.fingerprint", part), &tpl.fingerprint, is_partition_variant);
+            push_kv(&mut lines, &format!("ro.product.{}model", part), &tpl.model);
+            push_kv(&mut lines, &format!("ro.product.{}brand", part), &tpl.brand);
+            push_kv(&mut lines, &format!("ro.product.{}manufacturer", part), &tpl.manufacturer);
+            push_kv(&mut lines, &format!("ro.product.{}device", part), &tpl.device);
+            push_kv(&mut lines, &format!("ro.product.{}name", part), &tpl.product);
+            push_kv(&mut lines, &format!("ro.{}build.id", part), &tpl.build_id);
+            push_kv(&mut lines, &format!("ro.{}build.display.id", part), &tpl.display_id);
+            push_kv(&mut lines, &format!("ro.{}build.version.incremental", part), &tpl.incremental);
+            push_kv(&mut lines, &format!("ro.{}build.fingerprint", part), &tpl.fingerprint);
         }
-        push_prop(&mut lines, "ro.product.build.id", &tpl.build_id, true);
-        push_prop(&mut lines, "ro.product.build.fingerprint", &tpl.fingerprint, true);
-        push_prop(&mut lines, "ro.product.build.version.incremental", &tpl.incremental, true);
-        push_prop(&mut lines, "ro.build.product", &tpl.device, true);
-        push_prop(&mut lines, "ro.product.board", &tpl.board, false);
-        push_prop(&mut lines, "ro.board.platform", &tpl.board, false);
-        push_prop(&mut lines, "ro.hardware", &tpl.hardware, false);
-        push_prop(&mut lines, "ro.boot.hardware", &tpl.hardware, true);
-        push_prop(&mut lines, "ro.bootloader", &tpl.bootloader, false);
-        push_prop(&mut lines, "ro.boot.bootloader", &tpl.bootloader, true);
-        push_prop(&mut lines, "ro.build.host", &tpl.build_host, false);
-        push_prop(&mut lines, "ro.build.user", &tpl.build_user, false);
-        push_prop(&mut lines, "ro.build.version.security_patch", &tpl.security_patch, false);
-        push_prop(&mut lines, "ro.vendor.build.security_patch", &tpl.security_patch, true);
+        push_kv(&mut lines, "ro.product.build.id", &tpl.build_id);
+        push_kv(&mut lines, "ro.product.build.fingerprint", &tpl.fingerprint);
+        push_kv(&mut lines, "ro.product.build.version.incremental", &tpl.incremental);
+        push_kv(&mut lines, "ro.build.product", &tpl.device);
+        push_kv(&mut lines, "ro.product.board", &tpl.board);
+        push_kv(&mut lines, "ro.board.platform", &tpl.board);
+        push_kv(&mut lines, "ro.hardware", &tpl.hardware);
+        push_kv(&mut lines, "ro.boot.hardware", &tpl.hardware);
+        push_kv(&mut lines, "ro.bootloader", &tpl.bootloader);
+        push_kv(&mut lines, "ro.boot.bootloader", &tpl.bootloader);
+        push_kv(&mut lines, "ro.soc.manufacturer", &tpl.soc_manufacturer);
+        push_kv(&mut lines, "ro.soc.model", &tpl.soc_model);
+        push_kv(&mut lines, "ro.build.host", &tpl.build_host);
+        push_kv(&mut lines, "ro.build.user", &tpl.build_user);
+        push_kv(&mut lines, "ro.build.version.security_patch", &tpl.security_patch);
+        push_kv(&mut lines, "ro.vendor.build.security_patch", &tpl.security_patch);
 
-        if effective_sdk_spoof {
+        if route.mem {
+            let ddr_type = tpl.ddr_type.trim();
+            let ddr_vendor = tpl.ddr_vendor.trim();
+            if ram_gb > 0 {
+                let ram_str = format!("{}GB", ram_gb);
+                let ram_mb_str = (ram_gb * 1024).to_string();
+                push_kv(&mut lines, "ro.boot.ddr_size", &ram_str);
+                push_kv(&mut lines, "ro.boot.ramsize", &ram_str);
+                push_kv(&mut lines, "ro.boot.memsize", &ram_str);
+                push_kv(&mut lines, "ro.vendor.hw.ram", &ram_str);
+                push_kv(&mut lines, "ro.product.ram", &ram_str);
+                push_kv(&mut lines, "ro.config.ram_size", &ram_mb_str);
+                push_kv(&mut lines, "ro.sys.ram_size", &ram_str);
+                push_kv(&mut lines, "persist.sys.ram_size", &ram_str);
+
+                if !ddr_vendor.is_empty() && !ddr_type.is_empty() {
+                    let ddr_full = format!("{},{},{}", ram_str, ddr_vendor, ddr_type);
+                    push_kv(&mut lines, "ro.boot.hardware.ddr", &ddr_full);
+                    push_kv(&mut lines, "ro.boot.ddr_info", &ddr_full);
+                    push_kv(&mut lines, "ro.hardware.ddr", &ddr_full);
+                }
+            }
+            if !ddr_type.is_empty() {
+                push_kv(&mut lines, "ro.boot.ddr_type", ddr_type);
+            }
+        }
+
+        if route.sdk_spoof {
             for part in &["", "system.", "vendor.", "odm.", "product.", "system_ext."] {
-                let is_partition_variant = !part.is_empty();
-                push_prop(&mut lines, &format!("ro.{}build.version.release", part), &tpl.release, is_partition_variant);
-                push_prop(&mut lines, &format!("ro.{}build.version.sdk", part), &tpl.sdk_int, is_partition_variant);
+                push_kv(&mut lines, &format!("ro.{}build.version.release", part), &tpl.release);
+                push_kv(&mut lines, &format!("ro.{}build.version.sdk", part), &tpl.sdk_int);
             }
         }
-    }
 
-    // 4B. CPU 拓扑与频率独占属性段（独立生效，即使关闭「系统属性与 Build」或关闭文件引擎也能纯改 SoC 属性）
-    if route.cpu {
-        push_kv(&mut lines, "BUILD:SOC_MANUFACTURER", &tpl.soc_manufacturer);
-        push_kv(&mut lines, "BUILD:SOC_MODEL", &tpl.soc_model);
-        push_prop(&mut lines, "ro.soc.manufacturer", &tpl.soc_manufacturer, false);
-        push_prop(&mut lines, "ro.soc.model", &tpl.soc_model, false);
-    }
-
-    // 4C. 内存与内核信息独占属性段（多厂商 DDR 别名一律只修不插，避免向宿主 ROM 注入陌生厂商幽灵键）
-    if route.mem {
-        let ddr_type = tpl.ddr_type.trim();
-        let ddr_vendor = tpl.ddr_vendor.trim();
-        if ram_gb > 0 {
-            let ram_str = format!("{}GB", ram_gb);
-            let ram_mb_str = (ram_gb * 1024).to_string();
-            push_prop(&mut lines, "ro.boot.ddr_size", &ram_str, true);
-            push_prop(&mut lines, "ro.boot.ramsize", &ram_str, true);
-            push_prop(&mut lines, "ro.boot.memsize", &ram_str, true);
-            push_prop(&mut lines, "ro.vendor.hw.ram", &ram_str, true);
-            push_prop(&mut lines, "ro.product.ram", &ram_str, true);
-            push_prop(&mut lines, "ro.config.ram_size", &ram_mb_str, true);
-            push_prop(&mut lines, "ro.sys.ram_size", &ram_str, true);
-            push_prop(&mut lines, "persist.sys.ram_size", &ram_str, true);
-
-            if !ddr_vendor.is_empty() && !ddr_type.is_empty() {
-                let ddr_full = format!("{},{},{}", ram_str, ddr_vendor, ddr_type);
-                push_prop(&mut lines, "ro.boot.hardware.ddr", &ddr_full, true);
-                push_prop(&mut lines, "ro.boot.ddr_info", &ddr_full, true);
-                push_prop(&mut lines, "ro.hardware.ddr", &ddr_full, true);
+        // 自定义属性池（模板 CUSTOM_PROPS + 单应用局部覆写）：
+        // 严格豁免「空/0不输出」策略，原样保留用户编写的所有 key=value（如 ro.debuggable=0）
+        let append_custom_block = |out: &mut Vec<String>, block: &str| {
+            for raw in block.lines() {
+                let tr = raw.trim();
+                if tr.is_empty() || tr.starts_with('#') {
+                    continue;
+                }
+                if let Some(eq) = tr.find('=') {
+                    let k = tr[..eq].trim();
+                    if k.is_empty() || k.contains("lcd_density") || k.ends_with(".dpi") {
+                        continue;
+                    }
+                    if !route.sdk_spoof
+                        && (k.contains("build.version.sdk")
+                            || k.contains("build.version.release")
+                            || k.contains("first_api_level")
+                            || k.contains("preview_sdk")
+                            || k.contains("version.codename"))
+                    {
+                        continue;
+                    }
+                    out.push(tr.to_string());
+                }
             }
-        }
-        if !ddr_type.is_empty() {
-            push_prop(&mut lines, "ro.boot.ddr_type", ddr_type, true);
-        }
-    }
+        };
 
-    // 4D. 用户显式自定义属性（原样无前缀输出，允许在宿主不存在时走尾插/合成）
-    for line in explicit_custom_lines {
-        lines.push(line);
+        append_custom_block(&mut lines, &tpl.custom_props);
+        if !route.overrides.custom_props.is_empty() {
+            append_custom_block(&mut lines, &route.overrides.custom_props);
+        }
     }
 
     lines.join("\n") + "\n"
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::AppOverrides;
-
-    fn sample_tpl() -> DeviceTemplate {
-        DeviceTemplate {
-            id: "x15p".into(),
-            name: "Xiaomi 15 Pro".into(),
-            model: "2410DPN6CC".into(),
-            brand: "Xiaomi".into(),
-            manufacturer: "Xiaomi".into(),
-            device: "haotian".into(),
-            product: "haotian".into(),
-            board: "sun".into(),
-            hardware: "qcom".into(),
-            soc_manufacturer: "Qualcomm".into(),
-            soc_model: "SM8750-AB".into(),
-            cpu_hardware: "Qualcomm Technologies, Inc SM8750".into(),
-            cpu_cores: 8,
-            cpu_max_freq: 4320000,
-            cpu_clusters: "0-5:614400:3532800:0x001:0x51;6-7:806400:4320000:0x001:0x51".into(),
-            ram_gb: 16,
-            ddr_type: "LPDDR5X".into(),
-            ddr_vendor: "SKhynix".into(),
-            kernel_release: "6.6.30-android15".into(),
-            kernel_version: "#1 SMP PREEMPT".into(),
-            custom_props: "ro.product.odm.model=CUSTOM_ODM\nro.debuggable=0".into(),
-            ..DeviceTemplate::default()
-        }
-    }
-
-    fn base_route() -> AppRoute {
-        AppRoute {
-            pkg_name: "com.test.app".into(),
-            tpl_id: "x15p".into(),
-            build: true,
-            prop_mode: "cow".into(),
-            cow_prop: true,
-            gl: false,
-            gpu_mode: "safe".into(),
-            vfs: false,
-            vfs_mode: "off".into(),
-            cpu: false,
-            cpu_mode: "minimal".into(),
-            mem: false,
-            vfs_nodes: false,
-            probe: false,
-            sdk_spoof: false,
-            hdr_spoof: false,
-            refresh_rate: 0,
-            mount_ns: false,
-            process_scope: "smart".into(),
-            process_rules: String::new(),
-            overrides: AppOverrides::default(),
-        }
-    }
-
-    #[test]
-    fn test_build_only_isolation_and_patch_only_tags() {
-        let tpl = sample_tpl();
-        let mut r = base_route();
-        r.normalize();
-        let conf = compile_modular_conf(&tpl, &r);
-
-        assert!(conf.contains("META:ENABLE_BUILD=1\n"));
-        assert!(conf.contains("META:ENABLE_PROP=1\n"));
-        assert!(conf.contains("META:VFS_MODE=off\n"));
-        assert!(conf.contains("ro.product.model=2410DPN6CC\n"));
-        assert!(conf.contains("ro.product.board=sun\n"));
-        assert!(conf.contains("ro.hardware=qcom\n"));
-        // 分区变体自动标为 PROP_PATCH:
-        assert!(conf.contains("PROP_PATCH:ro.product.vendor.model=2410DPN6CC\n"));
-        // 用户显式在 CUSTOM_PROPS 写的键自动升级为可尾插且不重复输出 PROP_PATCH:
-        assert!(!conf.contains("PROP_PATCH:ro.product.odm.model="));
-        assert!(conf.contains("ro.product.odm.model=CUSTOM_ODM\n"));
-        assert!(conf.contains("ro.debuggable=0\n"));
-        // CPU / Mem 关掉时绝不从侧门泄漏
-        assert!(!conf.contains("ro.soc.model="));
-        assert!(!conf.contains("BUILD:SOC_MODEL="));
-        assert!(!conf.contains("ro.boot.hardware.ddr="));
-        assert!(!conf.contains("VFS:RAM_GB="));
-        assert!(!conf.contains("VFS:KERNEL_RELEASE="));
-    }
-
-    #[test]
-    fn test_cpu_only_with_file_engine_off_vs_mount_ns() {
-        let tpl = sample_tpl();
-        let mut r = base_route();
-        r.build = false;
-        r.cpu = true;
-        r.cpu_mode = "minimal".into();
-        r.vfs_mode = "off".into();
-        r.normalize();
-
-        let conf_off = compile_modular_conf(&tpl, &r);
-        assert!(conf_off.contains("META:ENABLE_BUILD=0\n"));
-        assert!(conf_off.contains("META:ENABLE_PROP=1\n"));
-        assert!(conf_off.contains("META:PROP_MODE=cow\n"));
-        assert!(conf_off.contains("META:ENABLE_CPU=1\n"));
-        assert!(conf_off.contains("META:CPU_MODE=minimal\n"));
-        assert!(conf_off.contains("META:VFS_MODE=off\n"));
-        assert!(conf_off.contains("BUILD:SOC_MODEL=SM8750-AB\n"));
-        assert!(conf_off.contains("ro.soc.model=SM8750-AB\n"));
-        assert!(!conf_off.contains("VFS:CPU_CORES="));
-        assert!(!conf_off.contains("ro.product.model="));
-
-        r.vfs_mode = "mount_ns".into();
-        r.normalize();
-        let conf_ns = compile_modular_conf(&tpl, &r);
-        assert!(conf_ns.contains("META:VFS_MODE=mount_ns\n"));
-        assert!(conf_ns.contains("META:ENABLE_MOUNT_NS=1\n"));
-        assert!(conf_ns.contains("VFS:CPU_CORES=8\n"));
-        assert!(!conf_ns.contains("VFS:KERNEL_RELEASE="));
-    }
-
-    #[test]
-    fn test_mem_domain_owns_ddr_and_kernel() {
-        let tpl = sample_tpl();
-        let mut r = base_route();
-        r.build = false;
-        r.mem = true;
-        r.vfs_mode = "mount_ns".into();
-        r.normalize();
-
-        let conf = compile_modular_conf(&tpl, &r);
-        assert!(conf.contains("META:ENABLE_PROP=1\n"));
-        assert!(conf.contains("META:ENABLE_MEM=1\n"));
-        assert!(conf.contains("PROP_PATCH:ro.boot.hardware.ddr=16GB,SKhynix,LPDDR5X\n"));
-        assert!(conf.contains("VFS:RAM_GB=16\n"));
-        assert!(conf.contains("VFS:KERNEL_RELEASE=6.6.30-android15\n"));
-        assert!(conf.contains("VFS:KERNEL_VERSION=#1 SMP PREEMPT\n"));
-        assert!(!conf.contains("VFS:CPU_CORES="));
-        assert!(!conf.contains("ro.soc.model="));
-    }
 }

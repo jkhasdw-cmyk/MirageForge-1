@@ -7,9 +7,18 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn is_safe_token(s: &str) -> bool {
-    if s.is_empty() || s.len() > 128 || s.contains("..") {
+    if s.is_empty()
+        || s.len() > 128
+        || s == "."
+        || s.contains("..")
+        || s.starts_with('.')
+        || s.starts_with('-')
+    {
         return false;
     }
     s.chars()
@@ -50,7 +59,8 @@ pub fn ensure_empty_log_file(path: &str, mode: u32) {
 }
 
 pub fn write_file_atomic(path: &str, content: &str, mode: u32) -> bool {
-    let tmp_path = format!("{}.tmp.{}", path, process::id());
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = format!("{}.tmp.{}.{}", path, process::id(), seq);
     let res = (|| -> std::io::Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
@@ -62,7 +72,7 @@ pub fn write_file_atomic(path: &str, content: &str, mode: u32) -> bool {
         file.sync_all()?;
         let mut perms = file.metadata()?.permissions();
         perms.set_mode(mode);
-        fs::set_permissions(&tmp_path, perms)?;
+        file.set_permissions(perms)?;
         drop(file);
         fs::rename(&tmp_path, path)?;
         Ok(())
